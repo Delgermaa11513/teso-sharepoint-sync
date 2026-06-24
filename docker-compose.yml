@@ -1,0 +1,107 @@
+services:
+  # PostgreSQL c расширением pgvector — единый слой данных (bronze/silver/gold + RAG).
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: teso_db
+    environment:
+      POSTGRES_DB: teso
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      # Только localhost — БД не должна торчать наружу даже при публичном IP.
+      - "192.168.90.15:5432:5432"
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      # Выполняется один раз при первой инициализации тома, по алфавиту имён файлов.
+      # DISABLED for migration: - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d teso"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Object storage для самих файлов из SharePoint (PDF/фото/Excel/чертежи).
+  minio:
+    image: minio/minio:latest
+    container_name: teso_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      # Только localhost — наружу не выставляем.
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # web-консоль
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Разовая инициализация бакета в MinIO.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD} &&
+      mc mb --ignore-existing local/${MINIO_BUCKET} &&
+      echo 'bucket ready';
+      "
+
+  # Worker: SharePoint (Graph API) -> MinIO + извлечение текста -> embeddings -> pgvector.
+  # Метаданные/колонки списков синкает Airbyte (разворачивается отдельно, см. README).
+  ingestor:
+    build: ./ingestor
+    container_name: teso_ingestor
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      DB_DSN: postgres://postgres:${POSTGRES_PASSWORD}@db:5432/teso
+      # Microsoft Graph (app registration, client credentials)
+      GRAPH_TENANT_ID: ${GRAPH_TENANT_ID}
+      GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID}
+      GRAPH_CLIENT_SECRET: ${GRAPH_CLIENT_SECRET}
+      SHAREPOINT_HOSTNAME: ${SHAREPOINT_HOSTNAME}
+      SHAREPOINT_SITE_PATH: ${SHAREPOINT_SITE_PATH}
+      # MinIO / S3
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${MINIO_BUCKET}
+      # Embeddings (OpenAI-совместимый endpoint; для класса A используйте локальный/приватный)
+      EMBEDDINGS_BASE_URL: ${EMBEDDINGS_BASE_URL}
+      EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY}
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL}
+      # Пилот: ограничить список библиотек (через запятую). Пусто = все.
+      LIBRARY_FILTER: ${LIBRARY_FILTER:-}
+    restart: unless-stopped
+
+  # PostgREST — read-API над gold-витринами для AI-агентов / BI / PowerApps.
+  postgrest:
+    image: postgrest/postgrest:v12.2.3
+    container_name: teso_api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${AUTHENTICATOR_PASSWORD}@db:5432/teso
+      PGRST_DB_SCHEMAS: gold
+      PGRST_DB_ANON_ROLE: web_anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_OPENAPI_SERVER_PROXY_URI: ${API_PUBLIC_URL}
+    ports:
+      # Публикуем на LAN-интерфейсе .14, чтобы nginx на .12 мог проксировать.
+      # Наружу (в интернет) выводит только nginx на .12 (path /qc-api/, allow LAN).
+      - "${POSTGREST_BIND:-127.0.0.1}:${POSTGREST_PORT:-3000}:3000"
+
+volumes:
+  dbdata:
+  miniodata:
